@@ -1,0 +1,60 @@
+name: Build Runtime Packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack_tag:
+        description: "Release tag for built packs (e.g. packs-v0.1.0)"
+        required: true
+        type: string
+      target_pack:
+        description: "Pack target to build"
+        required: true
+        default: "linux-dev"
+        type: choice
+        options:
+          - linux-dev
+          - all
+
+concurrency:
+  group: "aerodesk-packs-${{ github.ref }}-${{ inputs.pack_tag }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-packs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (ARM64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux-dev-core ARM64 rootfs pack
+        if: ${{ inputs.target_pack == 'linux-dev' || inputs.target_pack == 'all' }}
+        run: |
+          chmod +x scripts/build_linux_dev.sh
+          bash scripts/build_linux_dev.sh "${{ inputs.pack_tag }}"
+
+      - name: Publish pack release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK_TAG: ${{ inputs.pack_tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${PACK_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${PACK_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --title "AeroDesk Runtime Packs ${PACK_TAG}" \
+              --notes "Cloud-built ARM64 runtime packs for AeroDesk. Powered by Always Possible."
+          fi
+          gh release upload "${PACK_TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
