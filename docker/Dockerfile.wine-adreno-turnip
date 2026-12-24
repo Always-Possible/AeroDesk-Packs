@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# AeroDesk Packs - pack-adreno-turnip-arm64 (Wine WoW64 + Box64 + DXVK + Mesa Turnip)
+# AeroDesk Packs - pack-adreno-turnip-arm64 (x86_64 Wine WoW64 + Box64 + DXVK + Mesa Turnip, Native Rootless X11)
 # Powered by Always Possible
 
 # ------------------------------------------------------------------------------
@@ -35,30 +35,57 @@ RUN git clone --depth 1 --branch "${BOX64_VERSION}" https://github.com/ptitSeb/b
     && test -f /out/etc/box64.box64rc
 
 # ------------------------------------------------------------------------------
-# Stage 2: Lean ARM64 Wine + Mesa Turnip + DXVK + headless X11/noVNC runtime
+# Stage 2: Native Rootless X11 ARM64 Runtime (Kron4ek x86_64 Wine WoW64 + Box64)
+# ZERO VNC, ZERO noVNC, ZERO Xvfb, ZERO Openbox
 # ------------------------------------------------------------------------------
 FROM --platform=linux/arm64 debian:trixie-slim AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG WINE_VERSION=10.0
 ARG DXVK_VERSION=v3.2.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     curl \
+    xz-utils \
+    file \
     procps \
-    wine \
-    wine64 \
     mesa-vulkan-drivers \
     libvulkan1 \
     vulkan-tools \
     libgl1-mesa-dri \
-    xvfb \
-    x11vnc \
-    novnc \
-    websockify \
-    openbox \
+    libgl1 \
+    libegl1 \
+    libx11-6 \
+    libxext6 \
+    libxrender1 \
+    libxrandr2 \
+    libxfixes3 \
+    libxcursor1 \
+    libxi6 \
+    libxcomposite1 \
+    libxinerama1 \
+    libxxf86vm1 \
+    libxshmfence1 \
+    libxcb1 \
+    libxcb-dri3-0 \
+    libxcb-present0 \
+    libxcb-sync1 \
+    libxcb-shm0 \
+    libfreetype6 \
+    libfontconfig1 \
+    libgnutls30t64 \
+    libasound2t64 \
+    libpulse0 \
+    libdbus-1-3 \
+    libudev1 \
+    libusb-1.0-0 \
+    libsdl2-2.0-0 \
+    libxkbcommon0 \
     x11-utils \
+    x11-xserver-utils \
+    python3 \
     fonts-liberation \
     pulseaudio-utils \
     cabextract \
@@ -68,6 +95,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=box64-builder /out/usr/local/bin/box64 /usr/local/bin/box64
 COPY --from=box64-builder /out/etc/box64.box64rc /etc/box64.box64rc
 RUN chmod 0755 /usr/local/bin/box64
+
+# Fetch and install pinned Kron4ek Wine-Builds x86_64 WoW64 release
+RUN mkdir -p /opt/aerodesk/wine \
+    && curl -fsSL \
+      "https://github.com/Kron4ek/Wine-Builds/releases/download/${WINE_VERSION}/wine-${WINE_VERSION}-amd64-wow64.tar.xz" \
+      -o /tmp/wine.tar.xz \
+    && tar -xJf /tmp/wine.tar.xz -C /opt/aerodesk/wine --strip-components=1 \
+    && rm -f /tmp/wine.tar.xz
+
+# Create Box64 wrappers for wine and wineserver
+RUN printf '#!/usr/bin/env bash\nexec /usr/local/bin/box64 /opt/aerodesk/wine/bin/wine "$@"\n' > /usr/local/bin/wine \
+    && printf '#!/usr/bin/env bash\nexec /usr/local/bin/box64 /opt/aerodesk/wine/bin/wineserver "$@"\n' > /usr/local/bin/wineserver \
+    && chmod 0755 /usr/local/bin/wine /usr/local/bin/wineserver
+
+# Mandatory build-time native ARM64 verification (x86_64 Wine executed through Box64)
+RUN bash -euo pipefail -c ' \
+    WINE_FILE="$(file /opt/aerodesk/wine/bin/wine)"; \
+    echo "file: ${WINE_FILE}"; \
+    echo "${WINE_FILE}" | grep -q "x86-64"; \
+    /usr/local/bin/box64 --version; \
+    WINEDEBUG=-all /usr/local/bin/box64 /opt/aerodesk/wine/bin/wine --version \
+    '
 
 # Fetch and stage pinned open-source DXVK DLLs (x64 & x32)
 RUN DXVK_NUM="${DXVK_VERSION#v}" \
@@ -82,7 +131,7 @@ RUN DXVK_NUM="${DXVK_VERSION#v}" \
     && rm -rf /tmp/dxvk.tar.gz /tmp/dxvk-extract /tmp/* /var/tmp/*
 
 # Locate Mesa Freedreno (Turnip) Vulkan ICD and generate AeroDesk manifest
-RUN mkdir -p /opt/aerodesk/packs/turnip /workspace \
+RUN mkdir -p /opt/aerodesk/packs/turnip /workspace /mnt/phone /root/.wine \
     && chmod 1777 /tmp \
     && TURNIP_SO="$(find /usr/lib -name 'libvulkan_freedreno.so' -print -quit)" \
     && test -n "${TURNIP_SO}" \
@@ -90,113 +139,247 @@ RUN mkdir -p /opt/aerodesk/packs/turnip /workspace \
        "${TURNIP_SO}" > /opt/aerodesk/packs/turnip/freedreno_icd.aarch64.json \
     && cat /opt/aerodesk/packs/turnip/freedreno_icd.aarch64.json
 
-# Write Wine + Turnip + Box64 + DXVK desktop launcher (loopback-only noVNC)
+# Lightweight rootless X11 window metadata watcher (250 ms atomic JSON dump)
+RUN cat <<'EOF' > /opt/aerodesk/x11-window-watch.py
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# AeroDesk Rootless X11 Window Watcher
+# Powered by Always Possible
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+OUT_PATH = "/tmp/aerodesk-x11-windows.json"
+TMP_PATH = OUT_PATH + ".tmp"
+DISPLAY = os.environ.get("DISPLAY", ":0")
+RUNNING = True
+
+TREE_LINE_RE = re.compile(
+    r"^\s*(0x[0-9a-fA-F]+)\s+(?:\"((?:\\.|[^\"])*)\"|\(has no name\)):.*?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+(-?\d+)\+(-?\d+)"
+)
+
+
+def handle_stop(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+
+
+def run_cmd(args):
+    try:
+        res = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return res.stdout if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def query_window_props(win_id):
+    out = run_cmd([
+        "xprop", "-display", DISPLAY, "-id", win_id,
+        "_MOTIF_WM_HINTS", "_NET_WM_NAME", "WM_NAME", "_NET_WM_WINDOW_TYPE",
+    ])
+    title = None
+    decorated = True
+    win_type = "NORMAL"
+
+    for line in out.splitlines():
+        if line.startswith("_NET_WM_NAME") and "=" in line:
+            m = re.search(r'"(.*)"', line.split("=", 1)[1])
+            if m and m.group(1):
+                title = m.group(1)
+        elif title is None and line.startswith("WM_NAME") and "=" in line:
+            m = re.search(r'"(.*)"', line.split("=", 1)[1])
+            if m and m.group(1):
+                title = m.group(1)
+        elif line.startswith("_MOTIF_WM_HINTS") and "=" in line:
+            nums = [int(x) for x in re.findall(r"\d+", line.split("=", 1)[1])]
+            # flags (index 0) bit 1 (0x2) => MWM_HINTS_DECORATIONS; decorations (index 2) == 0 => borderless
+            if len(nums) >= 3 and (nums[0] & 2) != 0 and nums[2] == 0:
+                decorated = False
+        elif line.startswith("_NET_WM_WINDOW_TYPE") and "=" in line:
+            rhs = line.split("=", 1)[1]
+            m = re.search(r"_NET_WM_WINDOW_TYPE_([A-Z_]+)", rhs)
+            if m:
+                win_type = m.group(1)
+
+    return title, decorated, win_type
+
+
+def is_mapped(win_id):
+    out = run_cmd(["xwininfo", "-display", DISPLAY, "-id", win_id])
+    return "Map State: IsViewable" in out
+
+
+def poll_once():
+    tree = run_cmd(["xwininfo", "-display", DISPLAY, "-root", "-tree"])
+    windows = []
+    seen = set()
+    for line in tree.splitlines():
+        m = TREE_LINE_RE.match(line)
+        if not m:
+            continue
+        win_id, raw_title, w_s, h_s, _rx, _ry, ax, ay = m.groups()
+        if win_id in seen:
+            continue
+        w, h = int(w_s), int(h_s)
+        if w <= 2 or h <= 2:
+            continue
+        # Only inspect top-level child lines directly under root window
+        indent = len(line) - len(line.lstrip())
+        if indent > 8:
+            continue
+        if not is_mapped(win_id):
+            continue
+        seen.add(win_id)
+        prop_title, decorated, win_type = query_window_props(win_id)
+        title = prop_title or (raw_title or "")
+        windows.append({
+            "id": win_id,
+            "title": title,
+            "x": int(ax),
+            "y": int(ay),
+            "width": w,
+            "height": h,
+            "decorated": decorated,
+            "windowType": win_type,
+        })
+
+    payload = {
+        "display": DISPLAY,
+        "updatedAt": time.time(),
+        "windows": windows,
+    }
+    try:
+        with open(TMP_PATH, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(TMP_PATH, OUT_PATH)
+    except Exception:
+        pass
+
+
+def main():
+    while RUNNING:
+        poll_once()
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+RUN chmod 0755 /opt/aerodesk/x11-window-watch.py
+
+# Native rootless X11 Wine WoW64 + Box64 launcher (zero VNC / noVNC / Xvfb / Openbox)
 RUN cat <<'EOF' > /opt/aerodesk/start-wine.sh
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# AeroDesk Wine + Adreno Turnip + Box64 + DXVK launcher
+# AeroDesk Native Rootless X11 Wine WoW64 + Box64 + DXVK launcher
 # Powered by Always Possible
 
-set -euo pipefail
+set -uo pipefail
 
-mkdir -p /tmp /tmp/.X11-unix
-chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
+LOG_FILE="/tmp/aerodesk-wine.log"
+mkdir -p /tmp /tmp/runtime-root /root/.wine /etc
+chmod 1777 /tmp 2>/dev/null || true
+chmod 0700 /tmp/runtime-root 2>/dev/null || true
 
-export HOME="${HOME:-/root}"
-mkdir -p "$HOME"
-
-export WINEPREFIX="${WINEPREFIX:-/workspace/.wineprefix}"
+export HOME=/root
+export WINEPREFIX=/root/.wine
+export XDG_RUNTIME_DIR=/tmp/runtime-root
 export WINEARCH=win64
-export WINEDEBUG=-all
-export BOX64_DYNAREC=1
-export BOX64_NOBANNER=1
+export WINEESYNC=0
+export WINEFSYNC=0
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+export BOX64_DYNAREC="${BOX64_DYNAREC:-1}"
+export BOX64_LOG="${BOX64_LOG:-1}"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 export VK_ICD_FILENAMES=/opt/aerodesk/packs/turnip/freedreno_icd.aarch64.json
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d9,d3d10core,d3d11,dxgi=n,b}"
+export DISPLAY=:0
 
 if [ ! -s /etc/resolv.conf ]; then
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null || true
 fi
+if ! grep -qsE '^127\.0\.0\.1[[:space:]]+localhost' /etc/hosts 2>/dev/null; then
+  printf '127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n' >> /etc/hosts 2>/dev/null || true
+fi
 
-mkdir -p "$WINEPREFIX" "$(dirname "$WINEPREFIX")"
-
-WINE_BIN="$(command -v wine64 || command -v wine)"
-if [ -z "$WINE_BIN" ]; then
-  echo "[wine-desktop] ERROR: wine64 binary not found" >&2
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+  MSG="[wine-x11] ERROR: Native X11 socket /tmp/.X11-unix/X0 is missing. Start AeroDesk's X11 surface before launching Wine."
+  echo "$MSG" | tee -a "$LOG_FILE" >&2
   exit 1
 fi
 
-# Start display stack only if an AeroDesk native X11 socket (:0) is not already present
-STARTED_PIDS=()
+WINE_CMD="/usr/local/bin/wine"
+if [ ! -x "$WINE_CMD" ]; then
+  echo "[wine-x11] ERROR: $WINE_CMD wrapper not found" | tee -a "$LOG_FILE" >&2
+  exit 1
+fi
+
+# Start lightweight X11 window metadata watcher in background
+WATCH_PID=""
 cleanup() {
-  local pid
-  for pid in "${STARTED_PIDS[@]:-}"; do
-    kill "$pid" >/dev/null 2>&1 || true
-  done
+  if [ -n "$WATCH_PID" ]; then
+    kill "$WATCH_PID" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT INT TERM
 
-export DISPLAY="${DISPLAY:-:0}"
-if [ -S /tmp/.X11-unix/X0 ]; then
-  echo "[wine-desktop] using existing X11 display ${DISPLAY}"
-else
-  echo "[wine-desktop] starting headless Xvfb/Openbox/x11vnc/noVNC on 127.0.0.1:6080"
-  Xvfb :0 -screen 0 1280x720x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
-  STARTED_PIDS+=("$!")
-  for _ in $(seq 1 40); do
-    [ -S /tmp/.X11-unix/X0 ] && break
-    sleep 0.25
-  done
-  if [ ! -S /tmp/.X11-unix/X0 ]; then
-    echo "[wine-desktop] ERROR: Xvfb failed to start on :0" >&2
-    cat /tmp/xvfb.log >&2 || true
-    exit 1
-  fi
-  openbox >/tmp/openbox.log 2>&1 &
-  STARTED_PIDS+=("$!")
-  x11vnc -display :0 -localhost -nopw -forever -shared -rfbport 5900 >/tmp/x11vnc.log 2>&1 &
-  STARTED_PIDS+=("$!")
-  NOVNC_WEB="/usr/share/novnc"
-  if [ -d "$NOVNC_WEB" ]; then
-    websockify --web="$NOVNC_WEB" 127.0.0.1:6080 127.0.0.1:5900 >/tmp/novnc.log 2>&1 &
-    STARTED_PIDS+=("$!")
-  else
-    echo "[wine-desktop] WARN: ${NOVNC_WEB} missing; x11vnc listening on 127.0.0.1:5900"
+if [ -x /opt/aerodesk/x11-window-watch.py ]; then
+  if ! pgrep -f '/opt/aerodesk/x11-window-watch.py' >/dev/null 2>&1; then
+    python3 /opt/aerodesk/x11-window-watch.py >/dev/null 2>&1 &
+    WATCH_PID="$!"
   fi
 fi
 
-# Initialize WINEPREFIX once and stage DXVK DLLs non-destructively
-MARKER="${WINEPREFIX}/.aerodesk_dxvk_staged"
+# Initialize root-owned WINEPREFIX in rootless seamless mode (no virtual desktop)
 if [ ! -f "${WINEPREFIX}/system.reg" ]; then
-  echo "[wine-desktop] initializing Wine prefix at ${WINEPREFIX}..."
-  wineboot --init >/tmp/wineboot.log 2>&1 || true
+  echo "[wine-x11] Initializing Wine WoW64 prefix at ${WINEPREFIX}..." >> "$LOG_FILE"
+  "$WINE_CMD" wineboot --init >> "$LOG_FILE" 2>&1 || true
 fi
 
+# Map D: to Android shared phone storage when bind-mounted
+mkdir -p "${WINEPREFIX}/dosdevices"
+if [ -d /mnt/phone ]; then
+  ln -sfn /mnt/phone "${WINEPREFIX}/dosdevices/d:" 2>/dev/null || true
+fi
+if [ -d /workspace ]; then
+  ln -sfn /workspace "${WINEPREFIX}/dosdevices/z:" 2>/dev/null || true
+fi
+
+# Stage DXVK DLLs non-destructively once
+MARKER="${WINEPREFIX}/.aerodesk_dxvk_staged"
 if [ ! -f "$MARKER" ] && [ -d /opt/aerodesk/dxvk ]; then
-  echo "[wine-desktop] staging DXVK DLLs into ${WINEPREFIX}..."
+  echo "[wine-x11] Staging DXVK DLLs into ${WINEPREFIX}..." >> "$LOG_FILE"
   mkdir -p "${WINEPREFIX}/drive_c/windows/system32" "${WINEPREFIX}/drive_c/windows/syswow64"
-  if ls /opt/aerodesk/dxvk/x64/*.dll >/dev/null 2>&1; then
-    cp -f /opt/aerodesk/dxvk/x64/*.dll "${WINEPREFIX}/drive_c/windows/system32/"
-  fi
-  if ls /opt/aerodesk/dxvk/x32/*.dll >/dev/null 2>&1; then
-    cp -f /opt/aerodesk/dxvk/x32/*.dll "${WINEPREFIX}/drive_c/windows/syswow64/"
-  fi
+  ls /opt/aerodesk/dxvk/x64/*.dll >/dev/null 2>&1 && cp -f /opt/aerodesk/dxvk/x64/*.dll "${WINEPREFIX}/drive_c/windows/system32/"
+  ls /opt/aerodesk/dxvk/x32/*.dll >/dev/null 2>&1 && cp -f /opt/aerodesk/dxvk/x32/*.dll "${WINEPREFIX}/drive_c/windows/syswow64/"
   date -u +"%Y-%m-%dT%H:%M:%SZ" > "$MARKER"
 fi
 
-echo "[wine-desktop] ready (DISPLAY=${DISPLAY}, WINEPREFIX=${WINEPREFIX}, VK_ICD_FILENAMES=${VK_ICD_FILENAMES})"
+echo "[wine-x11] ready (DISPLAY=${DISPLAY}, WINEPREFIX=${WINEPREFIX}, VK_ICD_FILENAMES=${VK_ICD_FILENAMES})" >> "$LOG_FILE"
 
 if [ "$#" -gt 0 ]; then
-  echo "[wine-desktop] launching target: $*"
-  "$WINE_BIN" "$@"
+  echo "[wine-x11] launching target: $*" >> "$LOG_FILE"
+  "$WINE_CMD" "$@" >> "$LOG_FILE" 2>&1
 else
-  echo "[wine-desktop] launching winecfg desktop shell"
-  "$WINE_BIN" winecfg || true
-  if [ "${#STARTED_PIDS[@]}" -gt 0 ]; then
-    wait "${STARTED_PIDS[0]}"
-  fi
+  echo "[wine-x11] launching winecfg (rootless seamless mode)" >> "$LOG_FILE"
+  "$WINE_CMD" winecfg >> "$LOG_FILE" 2>&1
 fi
 EOF
-
 RUN chmod 0755 /opt/aerodesk/start-wine.sh
 
 CMD ["/opt/aerodesk/start-wine.sh"]
