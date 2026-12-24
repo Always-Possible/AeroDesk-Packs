@@ -91,9 +91,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cabextract \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-# Install Box64 binary & system config from builder stage
+# Install Box64 binary, system config & bundled x86_64 support libs from builder stage
 COPY --from=box64-builder /out/usr/local/bin/box64 /usr/local/bin/box64
 COPY --from=box64-builder /out/etc/box64.box64rc /etc/box64.box64rc
+COPY --from=box64-builder /out/usr/lib/box64-x86_64-linux-gnu /usr/lib/box64-x86_64-linux-gnu
 RUN chmod 0755 /usr/local/bin/box64
 
 # Fetch and install pinned Kron4ek Wine-Builds x86_64 WoW64 release
@@ -115,7 +116,8 @@ RUN bash -euo pipefail -c ' \
     echo "file: ${WINE_FILE}"; \
     echo "${WINE_FILE}" | grep -q "x86-64"; \
     /usr/local/bin/box64 --version; \
-    WINEDEBUG=-all /usr/local/bin/box64 /opt/aerodesk/wine/bin/wine --version \
+    ls -la /opt/aerodesk/wine/bin; \
+    WINEDEBUG=-all BOX64_LOG=1 /usr/local/bin/box64 /opt/aerodesk/wine/bin/wine --version 2>&1 \
     '
 
 # Fetch and stage pinned open-source DXVK DLLs (x64 & x32)
