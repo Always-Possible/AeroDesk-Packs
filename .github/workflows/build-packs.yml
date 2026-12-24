@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       pack_tag:
-        description: "Release tag for built packs (e.g. packs-v0.1.0)"
+        description: "Release tag for built packs (e.g. packs-v0.2.0)"
         required: true
         type: string
       target_pack:
@@ -14,6 +14,7 @@ on:
         type: choice
         options:
           - linux-dev
+          - adreno-turnip
           - all
 
 concurrency:
@@ -25,6 +26,7 @@ permissions:
 
 jobs:
   build-packs:
+    if: ${{ inputs.target_pack == 'linux-dev' || inputs.target_pack == 'all' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -39,12 +41,11 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build linux-dev-core ARM64 rootfs pack
-        if: ${{ inputs.target_pack == 'linux-dev' || inputs.target_pack == 'all' }}
         run: |
           chmod +x scripts/build_linux_dev.sh
           bash scripts/build_linux_dev.sh "${{ inputs.pack_tag }}"
 
-      - name: Publish pack release assets
+      - name: Publish linux-dev release assets
         env:
           GH_TOKEN: ${{ github.token }}
           PACK_TAG: ${{ inputs.pack_tag }}
@@ -55,6 +56,39 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --prerelease \
               --title "AeroDesk Runtime Packs ${PACK_TAG}" \
-              --notes "Cloud-built ARM64 runtime packs for AeroDesk. Powered by Always Possible."
+              --notes "Cloud-built ARM64 runtime packs for AeroDesk. Powered by Always Possible." || true
+            gh release view "${PACK_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+          fi
+          gh release upload "${PACK_TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+
+  build-adreno-turnip:
+    if: ${{ inputs.target_pack == 'adreno-turnip' || inputs.target_pack == 'all' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build pack-adreno-turnip-arm64 rootfs pack
+        run: |
+          chmod +x scripts/build_wine_adreno_turnip.sh
+          bash scripts/build_wine_adreno_turnip.sh "${{ inputs.pack_tag }}"
+
+      - name: Publish adreno-turnip release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK_TAG: ${{ inputs.pack_tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${PACK_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${PACK_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --title "AeroDesk Runtime Packs ${PACK_TAG}" \
+              --notes "Cloud-built ARM64 runtime packs for AeroDesk. Powered by Always Possible." || true
+            gh release view "${PACK_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
           fi
           gh release upload "${PACK_TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
