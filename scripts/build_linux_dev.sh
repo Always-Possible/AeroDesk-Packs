@@ -6,7 +6,7 @@
 set -euo pipefail
 
 PACK_TAG="${1:-${PACK_TAG:-packs-v0.1.0}}"
-REPO_SLUG="${GITHUB_REPOSITORY:-alwayspossible0-pixal/AeroDesk-Packs}"
+REPO_SLUG="${GITHUB_REPOSITORY:-Always-Possible/AeroDesk-Packs}"
 DIST_DIR="dist"
 IMAGE_TAG="aerodesk-linux-dev:${PACK_TAG}"
 CONTAINER_NAME="aerodesk-export-$$"
